@@ -1,0 +1,16 @@
+{
+	"name": "sfinanceprojectadf",
+	"properties": {
+		"trustModeClaimForMi": {
+			"value": "Disabled",
+			"editable": true,
+			"isExplicitlySet": false
+		}
+	},
+	"location": "centralindia",
+	"identity": {
+		"type": "SystemAssigned",
+		"principalId": "fa2f0a6a-5e4c-4145-ab31-7380699fa652",
+		"tenantId": "e8b49a90-015e-4146-944d-9f9af96d4a95"
+	}
+}
