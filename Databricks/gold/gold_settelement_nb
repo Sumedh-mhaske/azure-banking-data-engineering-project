@@ -1,0 +1,32 @@
+from pyspark.sql import functions as F
+
+settlements = spark.table(
+    "sfinanceprojectadbws.silver.settlements"
+)
+
+daily_settlements = (
+    settlements
+    .groupBy(
+        "settlement_date",
+        "currency",
+        "processor",
+        "settlement_status"
+    )
+    .agg(
+        F.count("settlement_id").alias("total_settlements"),
+        F.sum("gross_amount").alias("total_gross_amount"),
+        F.sum("fee_amount").alias("total_fees"),
+        F.sum("net_amount").alias("total_net_amount")
+    )
+)
+
+(
+    daily_settlements.write
+    .format("delta")
+    .mode("overwrite")
+    .saveAsTable(
+        "sfinanceprojectadbws.gold.daily_settlement_summary"
+    )
+)
+
+print("Loaded: gold.daily_settlement_summary")
