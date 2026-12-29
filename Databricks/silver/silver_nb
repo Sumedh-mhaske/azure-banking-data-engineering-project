@@ -1,0 +1,152 @@
+
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+
+spark.sql("CREATE SCHEMA IF NOT EXISTS silver")
+
+full_tables = {
+    "branches": "branch_id",
+    "customers": "customer_id",
+    "accounts": "account_id",
+    "kyc_history": "kyc_version_id",
+    "business_calendar": "calendar_date"
+}
+
+
+for table_name, primary_key in full_tables.items():
+
+
+    df = spark.table(f"bronze.{table_name}")
+
+    # Select only the latest FULL-load batch.
+    latest_batch = (
+        df.orderBy(F.col("ingestion_time").desc())
+        .select("batch_id")
+        .first()["batch_id"]
+    )
+
+    df = df.filter(F.col("batch_id") == latest_batch)
+
+
+    # Check missing primary keys.
+    if df.filter(
+        F.col(primary_key).isNull()
+        | (F.trim(F.col(primary_key).cast("string")) == "")
+    ).limit(1).count() > 0:
+        raise ValueError(f"{table_name}: missing primary key")
+
+
+    # Check duplicate primary keys.
+    duplicates = (
+        df.groupBy(primary_key)
+        .count()
+        .filter(F.col("count") > 1)
+    )
+
+
+    if duplicates.limit(1).count() > 0:
+        raise ValueError(f"{table_name}: duplicate primary key")
+
+
+    # Replace Silver with the latest full data.
+    df.write.format("delta").mode("overwrite").saveAsTable(
+        f"silver.{table_name}"
+    )
+
+
+    print(f"Loaded: silver.{table_name}")
+
+
+df = spark.table("bronze.transactions")
+
+
+# Convert important columns to the required types.
+df = (
+    df
+    .withColumn("amount", F.expr("try_cast(amount AS DECIMAL(18,2))"))
+    .withColumn("event_time", F.expr("try_cast(event_time AS TIMESTAMP)"))
+    .withColumn("updated_at", F.expr("try_cast(updated_at AS TIMESTAMP)"))
+    .withColumn(
+        "expected_settlement_date",
+        F.expr("try_cast(expected_settlement_date AS DATE)")
+    )
+)
+
+
+# Stop if required identifiers or timestamps are missing.
+invalid = df.filter("""
+    transaction_id IS NULL OR trim(transaction_id) = ''
+    OR account_id IS NULL OR trim(account_id) = ''
+    OR updated_at IS NULL
+    OR ingestion_time IS NULL
+""")
+
+
+if invalid.limit(1).count() > 0:
+    raise ValueError("Transactions: missing ID or update timestamp")
+
+
+# Latest source update first.
+# ingestion_time handles repeated copies of the same source version.
+window = Window.partitionBy("transaction_id").orderBy(
+    F.col("updated_at").desc(),
+    F.col("ingestion_time").desc()
+)
+
+
+transactions = (
+    df
+    .withColumn("row_number", F.row_number().over(window))
+    .filter(F.col("row_number") == 1)
+    .drop("row_number")
+)
+
+
+# Derive the India transaction date from the UTC event time.
+transactions = transactions.withColumn(
+    "business_date",
+    F.to_date(
+        F.from_utc_timestamp("event_time", "Asia/Kolkata")
+    )
+)
+
+
+# Check the latest records.
+invalid = transactions.filter("""
+    amount IS NULL OR amount <= 0
+    OR event_time IS NULL
+    OR currency IS NULL OR currency <> 'INR'
+    OR transaction_type IS NULL
+    OR transaction_type NOT IN ('CASH_DEPOSIT', 'TRANSFER_OUT', 'REVERSAL')
+    OR transaction_status IS NULL
+    OR transaction_status NOT IN ('POSTED', 'FAILED')
+    OR is_deleted IS NULL
+    OR (
+        transaction_type = 'TRANSFER_OUT'
+        AND (
+            payment_reference IS NULL OR trim(payment_reference) = ''
+            OR processor IS NULL OR processor <> 'BANKPAY'
+            OR expected_settlement_date IS NULL
+        )
+    )
+    OR (
+        transaction_type = 'REVERSAL'
+        AND (reversal_of_id IS NULL OR trim(reversal_of_id) = '')
+    )
+""")
+
+
+if invalid.limit(1).count() > 0:
+    raise ValueError("Transactions: invalid data; check Bronze")
+
+
+transactions.write.format("delta").mode("overwrite").saveAsTable(
+    "silver.transactions"
+)
+
+
+print("Loaded: silver.transactions")
