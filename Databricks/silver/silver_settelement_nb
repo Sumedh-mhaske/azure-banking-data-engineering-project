@@ -1,0 +1,79 @@
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+df = spark.table("bronze.settlements")
+
+
+# Convert CSV strings to dates and exact money values.
+settlements = (
+    df
+    .withColumn(
+        "settlement_date",
+        F.expr("try_cast(settlement_date AS DATE)")
+    )
+    .withColumn(
+        "gross_amount",
+        F.expr("try_cast(gross_amount AS DECIMAL(18,2))")
+    )
+    .withColumn(
+        "fee_amount",
+        F.expr("try_cast(fee_amount AS DECIMAL(18,2))")
+    )
+    .withColumn(
+        "net_amount",
+        F.expr("try_cast(net_amount AS DECIMAL(18,2))")
+    )
+)
+
+
+# Check required values and financial totals.
+invalid = settlements.filter("""
+    settlement_id IS NULL OR trim(settlement_id) = ''
+    OR file_id IS NULL OR trim(file_id) = ''
+    OR payment_reference IS NULL OR trim(payment_reference) = ''
+    OR processor IS NULL OR processor <> 'BANKPAY'
+    OR currency IS NULL OR currency <> 'INR'
+    OR settlement_date IS NULL
+    OR gross_amount IS NULL OR gross_amount <= 0
+    OR fee_amount IS NULL OR fee_amount < 0
+    OR net_amount IS NULL OR net_amount < 0
+    OR gross_amount - fee_amount <> net_amount
+    OR settlement_status IS NULL
+    OR settlement_status NOT IN ('SETTLED', 'REJECTED')
+""")
+
+
+if invalid.limit(1).count() > 0:
+    raise ValueError("Settlements: invalid data; check Bronze")
+
+
+# Identify business columns, excluding ingestion metadata.
+business_columns = [
+    column for column in settlements.columns
+    if column not in ["source", "ingestion_time"]
+]
+
+
+# Remove identical business records received more than once.
+settlements = settlements.dropDuplicates(business_columns)
+
+
+# The same settlement_id must not contain different business values.
+conflicts = (
+    settlements
+    .groupBy("settlement_id")
+    .count()
+    .filter(F.col("count") > 1)
+)
+
+
+if conflicts.limit(1).count() > 0:
+    raise ValueError("Settlements: conflicting records for settlement_id")
+
+
+settlements.write.format("delta").mode("overwrite").saveAsTable(
+    "silver.settlements"
+)
+
+
+print("Loaded: silver.settlements")
