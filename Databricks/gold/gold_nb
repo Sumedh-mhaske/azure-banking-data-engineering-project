@@ -1,0 +1,37 @@
+from pyspark.sql import functions as F
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+spark.sql("""
+CREATE SCHEMA IF NOT EXISTS sfinanceprojectadbws.gold
+""")
+
+transactions = spark.table(
+    "sfinanceprojectadbws.silver.transactions"
+)
+
+daily_transactions = (
+    transactions
+    .groupBy(
+        "business_date",
+        "currency",
+        "transaction_type",
+        "transaction_status"
+    )
+    .agg(
+        F.count("transaction_id").alias("total_transactions"),
+        F.sum("amount").alias("total_amount"),
+        F.avg("amount").alias("average_amount")
+    )
+)
+
+(
+    daily_transactions.write
+    .format("delta")
+    .mode("overwrite")
+    .saveAsTable(
+        "sfinanceprojectadbws.gold.daily_transaction_summary"
+    )
+)
+
+print("Loaded: gold.daily_transaction_summary")
